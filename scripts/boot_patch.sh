@@ -21,9 +21,6 @@
 # magisk             binary    The magisk binary.
 # magiskboot         binary    A tool to manipulate boot images.
 # init-ld            binary    The library that will be LD_PRELOAD of /init
-# stub.apk           binary    The stub Magisk app to embed into ramdisk.
-# chromeos           folder    This folder includes the utility and keys to sign
-#                  (optional)  chromeos boot images. Only used for Pixel C.
 #
 #######################################################################################
 
@@ -55,8 +52,6 @@ if [ -z $SOURCEDMODE ]; then
   cd "$(getdir "${BASH_SOURCE:-$0}")"
   # Load utility functions
   . ./util_functions.sh
-  # Check if 64-bit
-  api_level_arch_detect
 fi
 
 BOOTIMAGE="$1"
@@ -85,55 +80,62 @@ chmod -R 755 .
 # Unpack
 #########
 
-CHROMEOS=false
+VENDORBOOT=false
 
 ui_print "- Unpacking boot image"
 ./magiskboot unpack "$BOOTIMAGE"
 
 case $? in
   0 ) ;;
-  1 )
-    abort "! Unsupported/Unknown image format"
-    ;;
-  2 )
-    ui_print "- ChromeOS boot image detected"
-    CHROMEOS=true
+  3 )
+    ui_print "- Vendor boot image detected"
+    VENDORBOOT=true
     ;;
   * )
     abort "! Unable to unpack boot image"
     ;;
 esac
 
-###################
-# Ramdisk Restores
-###################
+#################
+# Ramdisk Checks
+#################
 
-# Test patch status and do restore
+unset RAMDISK
+for path in ramdisk.cpio vendor_ramdisk/init_boot.cpio vendor_ramdisk/ramdisk.cpio; do
+  if [ -e $path ]; then
+    RAMDISK=$path
+    break
+  fi
+done
+
 ui_print "- Checking ramdisk status"
-if [ -e ramdisk.cpio ]; then
-  ./magiskboot cpio ramdisk.cpio test
+if [ -n "$RAMDISK" ]; then
+  ./magiskboot cpio $RAMDISK test
   STATUS=$?
   SKIP_BACKUP=""
 else
-  # Stock A only legacy SAR, or some Android 13 GKIs
+  # No ramdisk found, create one from scratch
+  RAMDISK=ramdisk.cpio
+  # Could be stock A only legacy SAR, or some Android 13 GKIs
   STATUS=0
   SKIP_BACKUP="#"
 fi
+
 case $STATUS in
   0 )
     # Stock boot
     ui_print "- Stock boot image detected"
     SHA1=$(./magiskboot sha1 "$BOOTIMAGE" 2>/dev/null)
-    cat $BOOTIMAGE > stock_boot.img
-    cp -af ramdisk.cpio ramdisk.cpio.orig 2>/dev/null
+    cat "$BOOTIMAGE" > stock_boot.img
+    cp -af $RAMDISK ramdisk.cpio.orig 2>/dev/null
     ;;
   1 )
     # Magisk patched
     ui_print "- Magisk patched boot image detected"
-    ./magiskboot cpio ramdisk.cpio \
+    ./magiskboot cpio $RAMDISK \
     "extract .backup/.magisk config.orig" \
     "restore"
-    cp -af ramdisk.cpio ramdisk.cpio.orig
+    cp -af $RAMDISK ramdisk.cpio.orig
     rm -f stock_boot.img
     ;;
   2 )
@@ -164,24 +166,23 @@ $BOOTMODE && [ -z "$PREINITDEVICE" ] && PREINITDEVICE=$(./magisk --preinit-devic
 
 # Compress to save precious ramdisk space
 ./magiskboot compress=xz magisk magisk.xz
-./magiskboot compress=xz stub.apk stub.xz
 ./magiskboot compress=xz init-ld init-ld.xz
 
 echo "KEEPVERITY=$KEEPVERITY" > config
 echo "KEEPFORCEENCRYPT=$KEEPFORCEENCRYPT" >> config
 echo "RECOVERYMODE=$RECOVERYMODE" >> config
+echo "VENDORBOOT=$VENDORBOOT" >> config
 if [ -n "$PREINITDEVICE" ]; then
   ui_print "- Pre-init storage partition: $PREINITDEVICE"
   echo "PREINITDEVICE=$PREINITDEVICE" >> config
 fi
 [ -n "$SHA1" ] && echo "SHA1=$SHA1" >> config
 
-./magiskboot cpio ramdisk.cpio \
+./magiskboot cpio $RAMDISK \
 "add 0750 init magiskinit" \
 "mkdir 0750 overlay.d" \
 "mkdir 0750 overlay.d/sbin" \
 "add 0644 overlay.d/sbin/magisk.xz magisk.xz" \
-"add 0644 overlay.d/sbin/stub.xz stub.xz" \
 "add 0644 overlay.d/sbin/init-ld.xz init-ld.xz" \
 "patch" \
 "$SKIP_BACKUP backup ramdisk.cpio.orig" \
@@ -245,9 +246,6 @@ fi
 
 ui_print "- Repacking boot image"
 ./magiskboot repack "$BOOTIMAGE" || abort "! Unable to repack boot image"
-
-# Sign chromeos boot
-$CHROMEOS && sign_chromeos
 
 # Restore the original boot partition path
 [ -e "$BOOTNAND" ] && BOOTIMAGE="$BOOTNAND"

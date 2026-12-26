@@ -1,65 +1,36 @@
-use std::io::Read;
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    ops::{Deref, DerefMut},
-    os::fd::FromRawFd,
-    pin::Pin,
-};
-
+use nix::fcntl::OFlag;
 use quick_protobuf::{BytesReader, MessageRead, MessageWrite, Writer};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::os::fd::FromRawFd;
 
-use crate::ffi::{PropCb, prop_cb_exec};
-use crate::resetprop::proto::persistent_properties::{
-    PersistentProperties, mod_PersistentProperties::PersistentPropertyRecord,
-};
+use crate::resetprop::PropReader;
+use crate::resetprop::proto::persistent_properties::PersistentProperties;
+use crate::resetprop::proto::persistent_properties::mod_PersistentProperties::PersistentPropertyRecord;
 use base::const_format::concatcp;
-use base::libc::{O_CLOEXEC, O_RDONLY};
+use base::libc::mkstemp;
 use base::{
-    Directory, FsPathBuilder, LibcReturn, LoggedResult, MappedFile, SilentResultExt, Utf8CStr,
-    Utf8CStrBuf, WalkResult, clone_attr, cstr, debug, libc::mkstemp,
+    Directory, FsPathBuilder, LibcReturn, LoggedResult, MappedFile, SilentLogExt, Utf8CStr,
+    Utf8CStrBuf, WalkResult, clone_attr, cstr, debug, log_err,
 };
 
 const PERSIST_PROP_DIR: &str = "/data/property";
 const PERSIST_PROP: &str = concatcp!(PERSIST_PROP_DIR, "/persistent_properties");
 
-trait PropCbExec {
-    fn exec(&mut self, name: &Utf8CStr, value: &Utf8CStr);
-}
-
-impl PropCbExec for Pin<&mut PropCb> {
-    fn exec(&mut self, name: &Utf8CStr, value: &Utf8CStr) {
-        unsafe { prop_cb_exec(self.as_mut(), name.as_ptr(), value.as_ptr(), u32::MAX) }
-    }
-}
-
-impl Deref for PersistentProperties {
-    type Target = Vec<PersistentPropertyRecord>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.properties
-    }
-}
-
-impl DerefMut for PersistentProperties {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.properties
-    }
-}
-
 trait PropExt {
     fn find_index(&self, name: &Utf8CStr) -> Result<usize, usize>;
-    fn find(&mut self, name: &Utf8CStr) -> LoggedResult<&mut PersistentPropertyRecord>;
+    fn find(self, name: &Utf8CStr) -> Option<PersistentPropertyRecord>;
 }
 
 impl PropExt for PersistentProperties {
     fn find_index(&self, name: &Utf8CStr) -> Result<usize, usize> {
-        self.binary_search_by(|p| p.name.as_deref().cmp(&Some(name.deref())))
+        self.properties
+            .binary_search_by(|p| p.name.as_deref().cmp(&Some(name.as_str())))
     }
 
-    fn find(&mut self, name: &Utf8CStr) -> LoggedResult<&mut PersistentPropertyRecord> {
-        let idx = self.find_index(name).silent()?;
-        Ok(&mut self[idx])
+    fn find(self, name: &Utf8CStr) -> Option<PersistentPropertyRecord> {
+        let idx = self.find_index(name).ok()?;
+        self.properties.into_iter().nth(idx)
     }
 }
 
@@ -71,7 +42,7 @@ fn file_get_prop(name: &Utf8CStr) -> LoggedResult<String> {
     let path = cstr::buf::default()
         .join_path(PERSIST_PROP_DIR)
         .join_path(name);
-    let mut file = path.open(O_RDONLY | O_CLOEXEC).silent()?;
+    let mut file = path.open(OFlag::O_RDONLY | OFlag::O_CLOEXEC).silent()?;
     debug!("resetprop: read prop from [{}]", path);
     let mut s = String::new();
     file.read_to_string(&mut s)?;
@@ -89,7 +60,7 @@ fn file_set_prop(name: &Utf8CStr, value: Option<&Utf8CStr>) -> LoggedResult<()> 
         {
             let mut f = unsafe {
                 mkstemp(tmp.as_mut_ptr())
-                    .as_os_result("mkstemp", None, None)
+                    .into_os_result("mkstemp", None, None)
                     .map(|fd| File::from_raw_fd(fd))?
             };
             f.write_all(value.as_bytes())?;
@@ -110,7 +81,9 @@ fn proto_read_props() -> LoggedResult<PersistentProperties> {
     let mut r = BytesReader::from_bytes(m);
     let mut props = PersistentProperties::from_reader(&mut r, m)?;
     // Keep the list sorted for binary search
-    props.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    props
+        .properties
+        .sort_unstable_by(|a, b| a.name.cmp(&b.name));
     Ok(props)
 }
 
@@ -119,7 +92,7 @@ fn proto_write_props(props: &PersistentProperties) -> LoggedResult<()> {
     {
         let f = unsafe {
             mkstemp(tmp.as_mut_ptr())
-                .as_os_result("mkstemp", None, None)
+                .into_os_result("mkstemp", None, None)
                 .map(|fd| File::from_raw_fd(fd))?
         };
         debug!("resetprop: encode with protobuf [{}]", tmp);
@@ -130,88 +103,80 @@ fn proto_write_props(props: &PersistentProperties) -> LoggedResult<()> {
     Ok(())
 }
 
-pub fn persist_get_prop(name: &Utf8CStr, mut prop_cb: Pin<&mut PropCb>) {
-    let res: LoggedResult<()> = try {
-        if check_proto() {
-            let mut props = proto_read_props()?;
-            let prop = props.find(name)?;
+pub(super) fn persist_get_prop(key: &Utf8CStr) -> LoggedResult<String> {
+    if check_proto() {
+        let props = proto_read_props()?;
+        let prop = props.find(key).silent()?;
+        if let PersistentPropertyRecord {
+            name: Some(_),
+            value: Some(v),
+        } = prop
+        {
+            return Ok(v);
+        }
+    } else {
+        let value = file_get_prop(key)?;
+        debug!("resetprop: get persist prop [{}]=[{}]", key, value);
+        return Ok(value);
+    }
+    log_err!()
+}
+
+pub(super) fn persist_get_all_props(reader: &mut PropReader) -> LoggedResult<()> {
+    if check_proto() {
+        let props = proto_read_props()?;
+        props.properties.into_iter().for_each(|prop| {
             if let PersistentPropertyRecord {
                 name: Some(n),
                 value: Some(v),
             } = prop
             {
-                prop_cb.exec(Utf8CStr::from_string(n), Utf8CStr::from_string(v));
+                reader.put_str(n, v, 0);
             }
-        } else {
-            let mut value = file_get_prop(name)?;
-            prop_cb.exec(name, Utf8CStr::from_string(&mut value));
-            debug!("resetprop: found prop [{}] = [{}]", name, value);
-        }
-    };
-    res.ok();
-}
-
-pub fn persist_get_props(mut prop_cb: Pin<&mut PropCb>) {
-    let res: LoggedResult<()> = try {
-        if check_proto() {
-            let mut props = proto_read_props()?;
-            props.iter_mut().for_each(|prop| {
-                if let PersistentPropertyRecord {
-                    name: Some(n),
-                    value: Some(v),
-                } = prop
-                {
-                    prop_cb.exec(Utf8CStr::from_string(n), Utf8CStr::from_string(v));
-                }
-            });
-        } else {
-            let mut dir = Directory::open(cstr!(PERSIST_PROP_DIR))?;
-            dir.pre_order_walk(|e| {
-                if e.is_file()
-                    && let Ok(mut value) = file_get_prop(e.name())
-                {
-                    prop_cb.exec(e.name(), Utf8CStr::from_string(&mut value));
-                }
-                // Do not traverse recursively
-                Ok(WalkResult::Skip)
-            })?;
-        }
-    };
-    res.ok();
-}
-
-pub fn persist_delete_prop(name: &Utf8CStr) -> bool {
-    let res: LoggedResult<()> = try {
-        if check_proto() {
-            let mut props = proto_read_props()?;
-            let idx = props.find_index(name).silent()?;
-            props.remove(idx);
-            proto_write_props(&props)?;
-        } else {
-            file_set_prop(name, None)?;
-        }
-    };
-    res.is_ok()
-}
-
-pub fn persist_set_prop(name: &Utf8CStr, value: &Utf8CStr) -> bool {
-    let res: LoggedResult<()> = try {
-        if check_proto() {
-            let mut props = proto_read_props()?;
-            match props.find_index(name) {
-                Ok(idx) => props[idx].value = Some(value.to_string()),
-                Err(idx) => props.insert(
-                    idx,
-                    PersistentPropertyRecord {
-                        name: Some(name.to_string()),
-                        value: Some(value.to_string()),
-                    },
-                ),
+        });
+    } else {
+        let mut dir = Directory::open(cstr!(PERSIST_PROP_DIR))?;
+        dir.pre_order_walk(|e| {
+            if e.is_file()
+                && let Ok(value) = file_get_prop(e.name())
+            {
+                reader.put_str(e.name().to_string(), value, 0);
             }
-            proto_write_props(&props)?;
-        } else {
-            file_set_prop(name, Some(value))?;
+            // Do not traverse recursively
+            Ok(WalkResult::Skip)
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn persist_delete_prop(key: &Utf8CStr) -> LoggedResult<()> {
+    if check_proto() {
+        let mut props = proto_read_props()?;
+        let idx = props.find_index(key).silent()?;
+        props.properties.remove(idx);
+        proto_write_props(&props)?;
+    } else {
+        file_set_prop(key, None)?;
+    }
+    Ok(())
+}
+
+pub(super) fn persist_set_prop(key: &Utf8CStr, val: &Utf8CStr) -> LoggedResult<()> {
+    if check_proto() {
+        let mut props = proto_read_props()?;
+        match props.find_index(key) {
+            Ok(idx) => props.properties[idx].value = Some(val.to_string()),
+            Err(idx) => props.properties.insert(
+                idx,
+                PersistentPropertyRecord {
+                    name: Some(key.to_string()),
+                    value: Some(val.to_string()),
+                },
+            ),
         }
-    };
-    res.is_ok()
+        proto_write_props(&props)?;
+    } else {
+        file_set_prop(key, Some(val))?;
+    }
+    Ok(())
 }
